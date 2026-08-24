@@ -358,6 +358,46 @@ std::optional<DRMPRIME::DmaBufIdentity> AcquiredIdentity(CVideoBufferDRMPRIME* b
   return identity;
 }
 
+// Mesa imports some tiled layouts by converting them into a linear copy once,
+// on first use - panfrost does this for MTK 16L32, detiling with a compute
+// shader in pan_resource_modifier_convert(). The imported image is then a
+// snapshot of the dma-buf rather than a view of it, and Mesa has no way to
+// learn that the producer later wrote another frame into the same memory.
+//
+// The v4l2 capture pool recycles a handful of buffers, each exported once, so
+// caching by identity would hand back the first frame decoded into that buffer
+// for the rest of playback. Re-import these every time instead.
+bool RequiresReimport(const DRMPRIME::DmaBufIdentity& identity)
+{
+#if defined(DRM_FORMAT_MOD_VENDOR_MTK)
+  for (int i = 0; i < identity.nbObjects; i++)
+  {
+    if (identity.modifier[i] >> 56 == DRM_FORMAT_MOD_VENDOR_MTK)
+      return true;
+  }
+#endif
+  return false;
+}
+
+// refresh an already-cached slot in place; recycles it and fails on error
+template<typename EntryVec>
+bool RefreshEntry(CVideoBufferDRMPRIME* buffer,
+                  DRMPRIME::CDmaBufIdentityCache& cache,
+                  EntryVec& entries,
+                  std::vector<size_t>& freeSlots,
+                  uint32_t handle)
+{
+  auto& entry = entries[handle - 1];
+
+  entry->Reset();
+  if (entry->Import(buffer))
+    return true;
+
+  cache.InvalidateAll();
+  RecycleDoomed(cache, entries, freeSlots, {});
+  return false;
+}
+
 } // namespace
 
 CDRMPRIMETexture* CDRMPRIMETexturePool::GetOES(CVideoBufferDRMPRIME* buffer)
@@ -396,6 +436,11 @@ CDRMPRIMETexture* CDRMPRIMETexturePool::GetOES(CVideoBufferDRMPRIME* buffer)
     handle = static_cast<uint32_t>(slot) + 1;
     m_oesCache.Insert(*identity, handle, salt);
   }
+  else if (RequiresReimport(*identity) &&
+           !RefreshEntry(buffer, m_oesCache, m_oesEntries, m_oesFree, handle))
+  {
+    return nullptr;
+  }
 
   RecycleDoomed(m_oesCache, m_oesEntries, m_oesFree, {handle});
 
@@ -432,6 +477,11 @@ CDRMPRIMETextureYUV* CDRMPRIMETexturePool::GetYUV(CVideoBufferDRMPRIME* buffer)
     }
     handle = static_cast<uint32_t>(slot) + 1;
     m_yuvCache.Insert(*identity, handle);
+  }
+  else if (RequiresReimport(*identity) &&
+           !RefreshEntry(buffer, m_yuvCache, m_yuvEntries, m_yuvFree, handle))
+  {
+    return nullptr;
   }
 
   RecycleDoomed(m_yuvCache, m_yuvEntries, m_yuvFree, {handle});
