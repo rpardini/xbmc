@@ -265,6 +265,28 @@ bool CEGLImage::SupportsFormatAndModifier(uint32_t format, uint64_t modifier)
   if (modifier == DRM_FORMAT_MOD_LINEAR)
     return true;
 
+#if defined(DRM_FORMAT_MOD_MTK_16L_32S_TILE)
+  /*
+   * Mesa imports MediaTek 16L32 tiled buffers and detiles them with a compute
+   * shader, but deliberately leaves the modifier out of what it advertises -
+   * see "MTK 16L32 is only used if explicitly asked for" in panfrost's
+   * pan_format.h. Querying would reject a layout the driver does accept, so
+   * take it on trust and let eglCreateImageKHR be the arbiter.
+   *
+   * Only the 8-bit modifier is claimed. The 10-bit MT2110 layouts share the
+   * MTK vendor prefix but have no importer, and failing here lets a renderer
+   * that can handle them be tried instead of importing every frame into a
+   * black screen.
+   */
+  if (modifier == DRM_FORMAT_MOD_MTK_16L_32S_TILE)
+  {
+    CLog::Log(LOGDEBUG, "CEGLImage::{} - assuming support for format: {} modifier: {}",
+              __FUNCTION__, DRMHELPERS::FourCCToString(format),
+              DRMHELPERS::ModifierToString(modifier));
+    return true;
+  }
+#endif
+
   /*
    * Some broadcom modifiers have parameters encoded which need to be
    * masked out before comparing with reported modifiers.
