@@ -9,6 +9,7 @@
 #pragma once
 
 #include "cores/VideoPlayer/Buffers/VideoBuffer.h"
+#include "cores/VideoPlayer/DVDCodecs/DVDCodecs.h"
 #include "cores/VideoPlayer/DVDCodecs/Video/DVDVideoCodec.h"
 #include "cores/VideoPlayer/DVDStreamInfo.h"
 
@@ -38,6 +39,7 @@ public:
   const char* GetName() override { return m_name.c_str(); }
   unsigned GetAllowedReferences() override { return 5; }
   void SetCodecControl(int flags) override;
+  void Reopen() override;
 
 protected:
   void Drain();
@@ -60,6 +62,8 @@ protected:
   CDVDStreamInfo m_hints;
   double m_DAR = 1.0;
   bool m_checkedDeinterlace = false;
+  bool m_convertRequired = false;
+  CDVDCodecOptions m_options;
   AVCodecContext* m_pCodecContext = nullptr;
   AVFrame* m_pFrame = nullptr;
   AVFrame* m_pFilterFrame = nullptr;

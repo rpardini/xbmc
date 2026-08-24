@@ -167,8 +167,46 @@ static bool IsSupportedHwFormat(const enum AVPixelFormat fmt)
 
 static bool IsSupportedSwFormat(const enum AVPixelFormat fmt)
 {
-  return fmt == AV_PIX_FMT_YUV420P || fmt == AV_PIX_FMT_YUVJ420P || fmt == AV_PIX_FMT_YUV422P ||
-         fmt == AV_PIX_FMT_YUVJ422P || fmt == AV_PIX_FMT_YUV444P || fmt == AV_PIX_FMT_YUVJ444P;
+  switch (fmt)
+  {
+    case AV_PIX_FMT_YUV420P:
+    case AV_PIX_FMT_YUVJ420P:
+    case AV_PIX_FMT_YUV422P:
+    case AV_PIX_FMT_YUVJ422P:
+    case AV_PIX_FMT_YUV444P:
+    case AV_PIX_FMT_YUVJ444P:
+      return true;
+    /*
+     * Kept in lockstep with CVideoBufferPoolDMA::TranslateFormat, which needs
+     * the matching DRM fourcc to describe the buffer.
+     */
+#if defined(DRM_FORMAT_S010)
+    case AV_PIX_FMT_YUV420P10:
+      return true;
+#endif
+#if defined(DRM_FORMAT_S012)
+    case AV_PIX_FMT_YUV420P12:
+      return true;
+#endif
+#if defined(DRM_FORMAT_S210)
+    case AV_PIX_FMT_YUV422P10:
+      return true;
+#endif
+#if defined(DRM_FORMAT_S212)
+    case AV_PIX_FMT_YUV422P12:
+      return true;
+#endif
+#if defined(DRM_FORMAT_S410)
+    case AV_PIX_FMT_YUV444P10:
+      return true;
+#endif
+#if defined(DRM_FORMAT_S412)
+    case AV_PIX_FMT_YUV444P12:
+      return true;
+#endif
+    default:
+      return false;
+  }
 }
 
 static const AVCodecHWConfig* FindHWConfig(const AVCodec* codec)
@@ -315,8 +353,15 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
     return false;
 
   m_hints = hints;
+  m_options = options;
 
-  const AVCodecHWConfig* pConfig = FindHWConfig(pCodec);
+  /*
+   * Without a hardware device context ffmpeg will not offer the hardware pixel
+   * format, which is what keeps a forced software reopen from ending up back on
+   * the hardware path it was reopened to escape.
+   */
+  const AVCodecHWConfig* pConfig =
+      (hints.codecOptions & CODEC_FORCE_SOFTWARE) ? nullptr : FindHWConfig(pCodec);
   if (pConfig && (pConfig->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
   {
     const char* type = av_hwdevice_get_type_name(pConfig->device_type);
@@ -855,6 +900,19 @@ bool CDVDVideoCodecDRMPRIME::FilterOpen(const std::string& filters, bool test)
   return true;
 }
 
+void CDVDVideoCodecDRMPRIME::Reopen()
+{
+  m_filters.clear();
+  m_deintFilterName.clear();
+  m_checkedDeinterlace = false;
+  FilterClose();
+  avcodec_free_context(&m_pCodecContext);
+
+  if (!Open(m_hints, m_options))
+    CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - failed to reopen the decoder",
+              __FUNCTION__);
+}
+
 void CDVDVideoCodecDRMPRIME::FilterClose()
 {
   m_processInfo.SetVideoDeintMethod("none");
@@ -937,6 +995,8 @@ std::string CDVDVideoCodecDRMPRIME::GetConvertFilter()
   if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
     return {};
 
+  m_convertRequired = true;
+
   // UYVY because the MediaTek planes take packed YUV and RGB, but not NV12
   std::string filter = "scale_v4l2m2m=format=uyvy";
 
@@ -952,6 +1012,8 @@ std::string CDVDVideoCodecDRMPRIME::GetConvertFilter()
 
 std::string CDVDVideoCodecDRMPRIME::GetFilterChain(bool interlaced)
 {
+  m_convertRequired = false;
+
   // ask codec to do deinterlacing if possible
   EINTERLACEMETHOD mInt = m_processInfo.GetVideoSettings().m_InterlaceMethod;
   std::string filterChain;
@@ -1055,11 +1117,26 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecDRMPRIME::GetPicture(VideoPicture* pVideo
         FilterClose();
     }
 
-    if (m_pFilterGraph)
+    /*
+     * A conversion the graph could not be built for, or that fails on the first
+     * frame because no device accepts the layout, means hardware decoding leads
+     * nowhere for this stream. The mem2mem device is probed on the first frame,
+     * so both have to be treated the same way.
+     */
+    VCReturn filterState = m_pFilterGraph ? ProcessFilterIn() : VC_ERROR;
+
+    if (filterState == VC_ERROR && m_convertRequired)
     {
-      if (ProcessFilterIn() != VC_PICTURE)
-        return VC_NONE;
+      CLog::Log(LOGWARNING,
+                "CDVDVideoCodecDRMPRIME::{} - no conversion available for the decoded frame "
+                "layout, falling back to software decoding",
+                __FUNCTION__);
+      m_hints.codecOptions |= CODEC_FORCE_SOFTWARE;
+      return VC_REOPEN;
     }
+
+    if (m_pFilterGraph && filterState != VC_PICTURE)
+      return VC_NONE;
   }
   else
   {
