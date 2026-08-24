@@ -51,6 +51,7 @@ protected:
   void FilterClose();
   void FilterTest();
   std::string GetFilterChain(bool interlaced);
+  std::string GetConvertFilter();
 
   std::string m_name;
   std::string m_deintFilterName;

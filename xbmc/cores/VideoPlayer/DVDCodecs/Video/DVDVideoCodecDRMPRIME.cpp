@@ -21,10 +21,14 @@
 #include "utils/CPUInfo.h"
 #include "utils/StringUtils.h"
 #include "utils/log.h"
+#include "windowing/GraphicContext.h"
+#include "windowing/WinSystem.h"
 
 #if defined(HAVE_GBM)
 #include "windowing/gbm/WinSystemGbm.h"
 #endif
+
+#include <drm_fourcc.h>
 
 extern "C"
 {
@@ -32,6 +36,7 @@ extern "C"
 #include <libavfilter/buffersink.h>
 #include <libavfilter/buffersrc.h>
 #include <libavutil/error.h>
+#include <libavutil/hwcontext_drm.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
@@ -905,6 +910,46 @@ CDVDVideoCodec::VCReturn CDVDVideoCodecDRMPRIME::ProcessFilterOut()
   return VC_PICTURE;
 }
 
+/*
+ * The MediaTek decoder produces MM21, a tiled layout the display controller
+ * cannot scan out. Convert it with a mem2mem device so the frame can go
+ * straight to a DRM plane.
+ *
+ * The plane has no scaler (mtk_plane_atomic_check passes DRM_PLANE_NO_SCALING),
+ * so the source rectangle has to match the destination one and the mem2mem
+ * device has to do any downscaling as well.
+ */
+std::string CDVDVideoCodecDRMPRIME::GetConvertFilter()
+{
+  // the GLES renderer imports tiled buffers directly, only scanout needs this
+  if (CServiceBroker::GetSettingsComponent()->GetSettings()->GetInt(
+          CSettings::SETTING_VIDEOPLAYER_USEPRIMERENDERER) != 0)
+    return {};
+
+  if (!IsSupportedHwFormat(static_cast<AVPixelFormat>(m_pFrame->format)))
+    return {};
+
+  const auto* descriptor = reinterpret_cast<const AVDRMFrameDescriptor*>(m_pFrame->data[0]);
+  if (!descriptor || descriptor->nb_objects < 1)
+    return {};
+
+  const uint64_t modifier = descriptor->objects[0].format_modifier;
+  if (modifier == DRM_FORMAT_MOD_LINEAR || modifier == DRM_FORMAT_MOD_INVALID)
+    return {};
+
+  // UYVY because the MediaTek planes take packed YUV and RGB, but not NV12
+  std::string filter = "scale_v4l2m2m=format=uyvy";
+
+  const RESOLUTION_INFO info = CServiceBroker::GetWinSystem()->GetGfxContext().GetResInfo();
+  if (info.iScreenWidth > 0 && info.iScreenHeight > 0 &&
+      (m_pFrame->width > info.iScreenWidth || m_pFrame->height > info.iScreenHeight))
+  {
+    filter += StringUtils::Format(":w={}:h={}", info.iScreenWidth, info.iScreenHeight);
+  }
+
+  return filter;
+}
+
 std::string CDVDVideoCodecDRMPRIME::GetFilterChain(bool interlaced)
 {
   // ask codec to do deinterlacing if possible
@@ -920,6 +965,14 @@ std::string CDVDVideoCodecDRMPRIME::GetFilterChain(bool interlaced)
 
   if (mInt != VS_INTERLACEMETHOD_NONE && interlaced && !m_deintFilterName.empty())
     filterChain += m_deintFilterName;
+
+  /*
+   * Detiling comes first: the deinterlacer only understands linear frames and
+   * rejects anything else, so it has to run on the converted output.
+   */
+  const std::string convert = GetConvertFilter();
+  if (!convert.empty())
+    filterChain = filterChain.empty() ? convert : convert + "," + filterChain;
 
   return filterChain;
 }
